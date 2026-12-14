@@ -272,10 +272,32 @@ class ScratchHciBridge(Node):
         }
         ground_timeout = self.declare_parameter('ground_timeout_sec', 0.5).value
         ground_prefix = self.declare_parameter('ground_topic_prefix', '/TB20e_0/ground').value.rstrip('/')
+        boom_down_load_stall_enabled = bool(
+            self.declare_parameter('boom_down_load_stall_enabled', False).value
+        )
+        tilt_stop_enabled = bool(self.declare_parameter('tilt_stop_enabled', True).value)
+        tilt_stop_deg = float(self.declare_parameter('tilt_stop_deg', 5.0).value)
+        tilt_stop_hold_sec = float(self.declare_parameter('tilt_stop_hold_sec', 0.2).value)
+        tilt_stop_recovery_margin_deg = float(
+            self.declare_parameter('tilt_stop_recovery_margin_deg', 1.0).value
+        )
+        self._tilt_roll_topic = str(
+            self.declare_parameter('tilt_roll_topic', '/TB20e_0/current_body_roll_angle').value
+        ).strip()
+        self._tilt_pitch_topic = str(
+            self.declare_parameter('tilt_pitch_topic', '/TB20e_0/current_body_pitch_angle').value
+        ).strip()
+        if tilt_stop_enabled and (not self._tilt_roll_topic or not self._tilt_pitch_topic):
+            raise ValueError('tilt_roll_topic and tilt_pitch_topic must not be empty when tilt_stop_enabled is true')
         self._ground_clearance, self._ground_clearance_at = float('nan'), float('-inf')
         self._ground_timeout_sec = ground_timeout
         self._trajectory_scheduler = TrajectoryScheduler(
             ground_timeout_sec=ground_timeout,
+            boom_down_load_stall_enabled=boom_down_load_stall_enabled,
+            tilt_stop_enabled=tilt_stop_enabled,
+            tilt_stop_deg=tilt_stop_deg,
+            tilt_stop_hold_sec=tilt_stop_hold_sec,
+            tilt_stop_recovery_margin_deg=tilt_stop_recovery_margin_deg,
             **{name: self.declare_parameter(name, default).value for name, default in (
                 ('swing_load_stall_lead_deg', 2.5), ('boom_load_stall_lead_deg', 2.5),
                 ('arm_load_stall_lead_deg', 8.5), ('bucket_load_stall_lead_deg', 8.5),
@@ -307,6 +329,22 @@ class ScratchHciBridge(Node):
         )
         self._joint_state_subscription = self.create_subscription(
             JointState, self._joint_state_topic, self._joint_state_callback, 10
+        )
+        self._waiting_for_tilt_reported = False
+        self._tilt_started_at = time.monotonic()
+        self._tilt_roll_subscription = (
+            self.create_subscription(
+                Float64, self._tilt_roll_topic, self._tilt_roll_callback, 10
+            )
+            if tilt_stop_enabled
+            else None
+        )
+        self._tilt_pitch_subscription = (
+            self.create_subscription(
+                Float64, self._tilt_pitch_topic, self._tilt_pitch_callback, 10
+            )
+            if tilt_stop_enabled
+            else None
         )
         self._action_server_unavailable_reported = False
         self._waiting_for_joint_state_reported = False
@@ -372,6 +410,10 @@ class ScratchHciBridge(Node):
             if command in ("stop", "reset"):
                 self._stop_motion(reset=command == "reset")
                 return
+            if command == "tilt_rebase":
+                # 傾き緊急停止の解除（reset）とは分け、明示指令の時だけ水平基準を取り直す。
+                self._trajectory_scheduler.rebase_tilt()
+                return True
             if command == "barrier":
                 self._trajectory_scheduler.barrier(arrival=value == 1)
                 return
@@ -461,6 +503,31 @@ class ScratchHciBridge(Node):
         return f'{value:.3f}' if math.isfinite(value) and 0 <= now-self._ground_clearance_at <= self._ground_timeout_sec else 'unknown'
 
     @_motion_serialized
+    def _tilt_roll_callback(self, message: Float64) -> None:
+        """車体ロール角[deg]を受け取り、傾き緊急停止の監視を更新する。"""
+        self._handle_tilt_update(self._trajectory_scheduler.update_tilt_roll, message.data)
+
+    @_motion_serialized
+    def _tilt_pitch_callback(self, message: Float64) -> None:
+        """車体ピッチ角[deg]を受け取り、傾き緊急停止の監視を更新する。"""
+        self._handle_tilt_update(self._trajectory_scheduler.update_tilt_pitch, message.data)
+
+    def _handle_tilt_update(self, updater: Any, angle_deg: float) -> None:
+        """ロール・ピッチ更新でtilt_stop等が確定した時に安全停止とログ出力を行う。"""
+        previous_error = self._trajectory_scheduler.motion_error()
+        updater(angle_deg)
+        if self._trajectory_scheduler.tilt_ever_received():
+            self._waiting_for_tilt_reported = False
+        error = self._trajectory_scheduler.motion_error()
+        if self._trajectory_scheduler.motion_status() == -1 and error != previous_error:
+            self._stop_motion(error)
+            if error not in ("", "stopped"):
+                self._publish_active_axis_mask()
+                self.get_logger().error(
+                    f"Motion failed: reason={error} {self._trajectory_scheduler.motion_failure_details()}"
+                )
+
+    @_motion_serialized
     def _joint_state_callback(self, message: JointState) -> None:
         self._trajectory_scheduler.update_from_joint_state(
             message.name, message.position
@@ -501,6 +568,27 @@ class ScratchHciBridge(Node):
                 and (self._trajectory_scheduler.has_work() or self._mask_catch_up_targets
                      or self._trajectory_scheduler.resistance_held_axes())):
             self._stop_motion("lease_expired")
+        tilt_enabled = getattr(self._trajectory_scheduler, "tilt_enabled", None)
+        if (
+            tilt_enabled
+            and tilt_enabled()
+            and not self._trajectory_scheduler.tilt_ever_received()
+            and not getattr(self, "_waiting_for_tilt_reported", False)
+        ):
+            has_motion = (
+                self._trajectory_scheduler.has_work()
+                or bool(self._mask_catch_up_targets)
+                or bool(self._trajectory_scheduler.resistance_held_axes())
+            )
+            # tilt_stop_enabled でも初回IMUが未着の間は指令を拒否せず、警告だけ1回出す。
+            if has_motion or now - getattr(self, "_tilt_started_at", now) >= 1.0:
+                self.get_logger().warning(
+                    "tilt_stop_enabled is true, but no body roll/pitch sample has been "
+                    f"received yet ({getattr(self, '_tilt_roll_topic', '')}, "
+                    f"{getattr(self, '_tilt_pitch_topic', '')}); "
+                    "continuing without tilt stop until IMU arrives"
+                )
+                self._waiting_for_tilt_reported = True
         if ((self._mask_catch_up_targets or self._trajectory_scheduler.resistance_held_axes())
                 and self._trajectory_scheduler.stale_feedback(now)):
             self._stop_motion("stale")

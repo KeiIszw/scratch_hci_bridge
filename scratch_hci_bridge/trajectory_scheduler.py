@@ -57,7 +57,10 @@ class TrajectoryScheduler:
                  arm_load_stall_lead_deg=8.5, bucket_load_stall_lead_deg=8.5,
                  swing_load_stall_window_sec=1.5, boom_load_stall_window_sec=1.5,
                  arm_load_stall_window_sec=1.5, bucket_load_stall_window_sec=1.5,
-                 stall_motion_deg=0.5, motion_timeout_sec=240.0):
+                 stall_motion_deg=0.5, motion_timeout_sec=240.0,
+                 boom_down_load_stall_enabled=False, tilt_stop_enabled=True,
+                 tilt_stop_deg=5.0, tilt_stop_hold_sec=0.2,
+                 tilt_stop_recovery_margin_deg=1.0):
         if not math.isfinite(feedback_timeout_sec) or feedback_timeout_sec < 0:
             raise ValueError('feedback_timeout_sec must be finite and non-negative')
         if not math.isfinite(max_dispatch_delay_sec) or max_dispatch_delay_sec <= 0:
@@ -90,6 +93,37 @@ class TrajectoryScheduler:
         self._motion_started_at = None
         self._stall_samples = {a: deque() for a, _ in PID_JOINTS}
         self._resistance_holds = {}
+        if not isinstance(boom_down_load_stall_enabled, bool):
+            raise ValueError('boom_down_load_stall_enabled must be a bool')
+        if not isinstance(tilt_stop_enabled, bool):
+            raise ValueError('tilt_stop_enabled must be a bool')
+        if isinstance(tilt_stop_deg, bool) or not math.isfinite(tilt_stop_deg) or tilt_stop_deg <= 0:
+            raise ValueError('tilt_stop_deg must be finite and positive')
+        if isinstance(tilt_stop_hold_sec, bool) or not math.isfinite(tilt_stop_hold_sec) or tilt_stop_hold_sec < 0:
+            raise ValueError('tilt_stop_hold_sec must be finite and non-negative')
+        if (
+            isinstance(tilt_stop_recovery_margin_deg, bool)
+            or not math.isfinite(tilt_stop_recovery_margin_deg)
+            or tilt_stop_recovery_margin_deg < 0
+        ):
+            raise ValueError('tilt_stop_recovery_margin_deg must be finite and non-negative')
+        self._boom_down_load_stall_enabled = boom_down_load_stall_enabled
+        self._tilt_stop_enabled = tilt_stop_enabled
+        self._tilt_stop_deg = float(tilt_stop_deg)
+        self._tilt_hold_sec = float(tilt_stop_hold_sec)
+        self._tilt_recovery_margin_deg = float(tilt_stop_recovery_margin_deg)
+        self._tilt_roll_deg = None
+        self._tilt_pitch_deg = None
+        self._tilt_roll_at = float('-inf')
+        self._tilt_pitch_at = float('-inf')
+        self._tilt_ever_received = False
+        self._tilt_ref_up = None
+        self._tilt_exceeded_since = None
+        self._tilt_last_deg = None
+        # tilt_stop後のreset時に記録する一時的な停止閾値[deg]。
+        # 水平側へ戻る動きで再停止しないための余裕を持たせ、tilt_stop_deg未満で通常判定へ戻す。
+        self._tilt_recovery_threshold_deg = None
+        self._tilt_recovery_pending = False
         self._stall_positions = {}
         self._stall_basis_axes = set()
         self._tracking_trajectory = None
@@ -525,7 +559,7 @@ class TrajectoryScheduler:
                 return None
             if self._in_flight is not None and self._in_flight != replacing:
                 return None
-            if any(not self._feedback_is_fresh(a, current) for a, _ in PID_JOINTS):
+            if any(not self._feedback_is_fresh(a, current) for a, _ in PID_JOINTS) or self._tilt_stale(current):
                 return None
             if not self._ensure_timeline(current):
                 return None
@@ -818,8 +852,22 @@ class TrajectoryScheduler:
             self._motion_started_at = None
             self._motion_outcome = 'arrived' if reset else ('stopped' if reason == 'stopped'
                                                             and self._last_error in ('', 'stopped') else 'abnormal')
+            self._tilt_exceeded_since = None
             if reset:
                 self._stall_positions.clear()
+                # 水平の初期基準はresetで上書きしない（傾いた姿勢を基準にすると水平復帰時に再停止するため）。
+                # tilt_stop直後のresetだけ、現在傾き＋余裕を超えない限り再停止しない回復閾値へ切り替える。
+                if self._last_error == 'tilt_stop':
+                    if self._tilt_last_deg is None:
+                        self._tilt_recovery_pending = True
+                    elif self._tilt_last_deg >= self._tilt_stop_deg:
+                        self._tilt_recovery_threshold_deg = (
+                            self._tilt_last_deg + self._tilt_recovery_margin_deg
+                        )
+                        self._tilt_recovery_pending = False
+                    else:
+                        self._tilt_recovery_threshold_deg = None
+                        self._tilt_recovery_pending = False
             self._ready_at = None
             self._generation += 1
             self._interrupting = self._in_flight is not None
@@ -833,11 +881,139 @@ class TrajectoryScheduler:
     def stale_feedback(self, now=None):
         current = time.monotonic() if now is None else now
         with self._lock:
-            return any(not self._feedback_is_fresh(a, current) for a, _ in PID_JOINTS)
+            return any(not self._feedback_is_fresh(a, current) for a, _ in PID_JOINTS) or self._tilt_stale(current)
+
+    def tilt_enabled(self):
+        """車体の傾き緊急停止が有効かを返す。"""
+        return self._tilt_stop_enabled
+
+    def tilt_ever_received(self):
+        """有効なロール・ピッチの組を一度でも受信したかを返す。"""
+        with self._lock:
+            return self._tilt_ever_received
+
+    def tilt_angle_deg(self):
+        """基準姿勢からの最新の傾き角[deg]を返す。未確定時はNone。"""
+        with self._lock:
+            return self._tilt_last_deg
+
+    def tilt_recovery_threshold_deg(self):
+        """tilt_stop後の回復モード時の停止閾値[deg]を返す。通常判定中はNone。"""
+        with self._lock:
+            return self._tilt_recovery_threshold_deg
+
+    def rebase_tilt(self, now=None):
+        """現在姿勢を傾き監視の新しい水平基準として取り直す。
+
+        新鮮なロール・ピッチ組が揃っていれば即座に基準を更新し、未着・古い場合は
+        次の有効な受信組を基準にする。回復モードの閾値と超過タイマも初期化する。
+        """
+        current = time.monotonic() if now is None else now
+        with self._lock:
+            self._tilt_recovery_threshold_deg = None
+            self._tilt_recovery_pending = False
+            self._tilt_exceeded_since = None
+            if self._tilt_pair_fresh(current):
+                self._tilt_ref_up = _up_vector_from_roll_pitch_deg(
+                    self._tilt_roll_deg, self._tilt_pitch_deg
+                )
+                self._tilt_last_deg = 0.0
+            else:
+                self._tilt_ref_up = None
+                self._tilt_last_deg = None
+
+    def update_tilt_roll(self, roll_deg, now=None):
+        """車体ロール角[deg]を更新し、傾き超過を監視する。"""
+        self._update_tilt_axis('roll', roll_deg, now)
+
+    def update_tilt_pitch(self, pitch_deg, now=None):
+        """車体ピッチ角[deg]を更新し、傾き超過を監視する。"""
+        self._update_tilt_axis('pitch', pitch_deg, now)
+
+    def _update_tilt_axis(self, axis, value_deg, now=None):
+        """ロールまたはピッチの最新値を保存し、両軸が新鮮なら基準との傾き角を評価する。"""
+        current = time.monotonic() if now is None else now
+        with self._lock:
+            if not self._tilt_stop_enabled:
+                return
+            if not math.isfinite(value_deg):
+                if axis == 'roll':
+                    self._tilt_roll_deg = None
+                    self._tilt_roll_at = float('-inf')
+                else:
+                    self._tilt_pitch_deg = None
+                    self._tilt_pitch_at = float('-inf')
+                self._tilt_exceeded_since = None
+                self._tilt_last_deg = None
+                if self.has_work() or self._resistance_holds:
+                    self.stop('nonfinite_feedback')
+                return
+            if axis == 'roll':
+                self._tilt_roll_deg = float(value_deg)
+                self._tilt_roll_at = current
+            else:
+                self._tilt_pitch_deg = float(value_deg)
+                self._tilt_pitch_at = current
+            self._evaluate_tilt(current)
+
+    def _tilt_pair_fresh(self, now):
+        """ロール・ピッチの両方が受信済みかつタイムアウト内かを返す。"""
+        if self._tilt_roll_deg is None or self._tilt_pitch_deg is None:
+            return False
+        if self._feedback_timeout_sec == 0.0:
+            return True
+        return ((now <= self._tilt_roll_at or now - self._tilt_roll_at <= self._feedback_timeout_sec)
+                and (now <= self._tilt_pitch_at or now - self._tilt_pitch_at <= self._feedback_timeout_sec))
+
+    def _tilt_stale(self, now):
+        """最初の有効組を受けた後にIMUが途絶したかを返す。"""
+        return self._tilt_stop_enabled and self._tilt_ever_received and not self._tilt_pair_fresh(now)
+
+    def _evaluate_tilt(self, now):
+        """基準姿勢の重力方向とのなす角を調べ、閾値超過がhold秒続いたらtilt_stopでラッチする。"""
+        if not self._tilt_stop_enabled or not self._tilt_pair_fresh(now):
+            return
+        self._tilt_ever_received = True
+        current_up = _up_vector_from_roll_pitch_deg(self._tilt_roll_deg, self._tilt_pitch_deg)
+        if self._tilt_ref_up is None:
+            self._tilt_ref_up = current_up
+            self._tilt_last_deg = 0.0
+            self._tilt_exceeded_since = None
+            self._tilt_recovery_threshold_deg = None
+            self._tilt_recovery_pending = False
+            return
+        tilt_deg = _tilt_angle_deg(self._tilt_ref_up, current_up)
+        self._tilt_last_deg = tilt_deg
+        if self._motion_failed:
+            return
+        if self._tilt_recovery_pending:
+            self._tilt_recovery_pending = False
+            if tilt_deg >= self._tilt_stop_deg:
+                self._tilt_recovery_threshold_deg = tilt_deg + self._tilt_recovery_margin_deg
+            else:
+                self._tilt_recovery_threshold_deg = None
+        if self._tilt_recovery_threshold_deg is not None and tilt_deg < self._tilt_stop_deg:
+            # 基準姿勢との傾きが通常閾値を下回ったら回復モードを終え、通常判定に戻す。
+            self._tilt_recovery_threshold_deg = None
+        stop_threshold_deg = (
+            self._tilt_recovery_threshold_deg
+            if self._tilt_recovery_threshold_deg is not None
+            else self._tilt_stop_deg
+        )
+        if tilt_deg > stop_threshold_deg:
+            if self._tilt_exceeded_since is None or now < self._tilt_exceeded_since:
+                self._tilt_exceeded_since = now
+            if now - self._tilt_exceeded_since >= self._tilt_hold_sec - 1e-9:
+                self.stop('tilt_stop')
+                if self._last_error == 'tilt_stop':
+                    self._failure_details = f'tilt_deg={tilt_deg:.2f} {self._failure_details}'.strip()
+        else:
+            self._tilt_exceeded_since = None
 
     def check_deadlines(self, now=None):
         current = time.monotonic() if now is None else now
         with self._lock:
+            self._evaluate_tilt(current)
             if (self.has_work() and self._motion_started_at is not None
                     and current-self._motion_started_at > self._motion_timeout):
                 self.stop('motion_timeout')
@@ -994,6 +1170,11 @@ class TrajectoryScheduler:
             return
         segment = segments[-1]
         direction = (segment.target > segment.origin)-(segment.target < segment.origin)
+        if axis == 'boom' and direction > 0 and not self._boom_down_load_stall_enabled:
+            # ブーム下げで岩・地面を押す時は車体が浮く傾きで緊急停止するため、
+            # 既定ではブーム下げ方向の抵抗停止を行わない。
+            self._stall_samples[axis].clear()
+            return
         measured = self._feedback_positions_rad[axis]
         # swingも連続計画の方向を使う。wrapした実測だけを計画付近の同値角へ揃える。
         lead = _shortest_angular_delta(planned, measured) if axis == 'swing' else planned-measured
@@ -1099,6 +1280,37 @@ class TrajectoryScheduler:
         updated_at = self._feedback_updated_at[http_name]
         # 経過時間が負になるのは、擬似時計を使うテストの場合だけである。
         return now <= updated_at or now - updated_at <= self._feedback_timeout_sec
+
+
+def _up_vector_from_roll_pitch_deg(roll_deg: float, pitch_deg: float) -> tuple[float, float, float]:
+    """ロール・ピッチ角[deg]から車体座標系の鉛直上向き単位ベクトルを求める。
+
+    ZYXオイラー角（yaw→pitch→roll、ROS FLU / Unity ConfigurableIMUPublisher準拠）で
+    world上向き (0, 0, 1) を車体座標系へ変換するとyaw成分は消える。
+    既知の限界: 上部旋回体（body_link）上のIMUを使うため、斜面上で旋回すると
+    車体に対する見かけの傾きが変化し得る。
+    """
+    roll = math.radians(roll_deg)
+    pitch = math.radians(pitch_deg)
+    cos_pitch = math.cos(pitch)
+    return (
+        -math.sin(pitch),
+        math.sin(roll) * cos_pitch,
+        math.cos(roll) * cos_pitch,
+    )
+
+
+def _tilt_angle_deg(
+    reference_up: tuple[float, float, float],
+    current_up: tuple[float, float, float],
+) -> float:
+    """基準姿勢と現在姿勢の重力方向（上向き単位ベクトル）のなす角[deg]を返す。"""
+    dot = (
+        reference_up[0] * current_up[0]
+        + reference_up[1] * current_up[1]
+        + reference_up[2] * current_up[2]
+    )
+    return math.degrees(math.acos(max(-1.0, min(1.0, dot))))
 
 
 def _shortest_angular_delta(target: float, current: float) -> float:

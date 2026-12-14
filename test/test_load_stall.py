@@ -31,6 +31,7 @@ def submitted(s, command='bucket_dump', delta=30, speed=15):
 @pytest.mark.parametrize('axis,cmd', [('boom','boom_down'),('arm','arm_extend'),('bucket','bucket_dump')])
 def test_resistance_holds_drops_future_and_next_relative_uses_stopped_position(axis, cmd):
     s = scheduler()
+    s._boom_down_load_stall_enabled = (cmd == 'boom_down')
     goal = submitted(s, cmd)
     assert add(s, command=cmd, delta=5, now=.1)
     held = s._feedback_positions_rad[axis]
@@ -284,6 +285,7 @@ def test_normal_completion_without_gate_preserves_equivalent_swing_hold():
 def test_window_detects_vibration_and_slow_sink_without_speed_timer_resets(sink_deg_s):
     """0.16度の揺れや緩い沈み込みでも、幅0.5度未満なら窓で打ち切る。"""
     s = scheduler()
+    s._boom_down_load_stall_enabled = True
     submitted(s, 'boom_down', delta=30)
     detected = None
     for i in range(1, 201):
@@ -300,6 +302,7 @@ def test_window_detects_vibration_and_slow_sink_without_speed_timer_resets(sink_
 def test_window_does_not_stop_sustained_motion_above_range_threshold():
     """0.4度/秒は1.5秒で0.6度進むため、低速でも抵抗停止にしない。"""
     s = scheduler()
+    s._boom_down_load_stall_enabled = True
     submitted(s, 'boom_down')
     for i in range(1, 251):
         s.update_from_joint_state(NAMES, [0, math.radians(-50+.4*i*.02), 2, 1], now=i*.02)
@@ -311,6 +314,7 @@ def test_fixed_hold_survives_drift_completion_other_axis_and_explicit_release(ar
     """ゲートや完了で停止角を更新せず、他軸goalにも固定保持・許容を引き継ぐ。"""
     from test_catch_up_axis_mask import harness, mask
     h = harness(); s = h.scheduler
+    s._boom_down_load_stall_enabled = True
     assert add(s, command='boom_down', delta=30, speed=15)
     h.tick(0); h.accept(0)
     if arrival_gate:
@@ -356,6 +360,7 @@ def test_stop_discards_guard_or_active_hold_and_accepts_next_command_without_res
         assert s.start_ground_guard('boom_down', 15, now=0, travel_deg=30)
         goal = s.pending_snapshot(now=0); s.mark_submitted(goal)
     else:
+        s._boom_down_load_stall_enabled = True
         goal = submitted(s, 'boom_down')
         observe(s, .02, 3.5)
         assert s.resistance_held_axes() == {'boom'}
@@ -376,6 +381,7 @@ def test_idle_active_hold_still_obeys_lease_and_feedback_deadlines(reason):
     """idle表示後も能動出力を続けるため、リースと角度鮮度の監視を残す。"""
     from test_catch_up_axis_mask import harness, mask
     h = harness();s = h.scheduler
+    s._boom_down_load_stall_enabled = True
     assert add(s, command='boom_down', delta=30)
     h.tick(0); h.accept(0)
     observe(s, .02, 3.5)

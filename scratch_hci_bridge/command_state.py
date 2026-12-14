@@ -77,7 +77,7 @@ SUPPORTED_COMMANDS = (
     | frozenset(GUARD_CONTACT_COMMANDS)
     | frozenset(GUARD_CLEARANCE_COMMANDS)
     | frozenset(AXIS_STOP_COMMANDS)
-    | frozenset(("left_crawler_speed", "right_crawler_speed", "stop", "reset", "barrier"))
+    | frozenset(("left_crawler_speed", "right_crawler_speed", "stop", "reset", "barrier", "tilt_rebase"))
 )
 
 
@@ -132,7 +132,7 @@ class CommandState:
             return False
         if command == "barrier":
             return value in (0, 1)
-        if command in ("stop", "reset") or command in GUARD_CONTACT_COMMANDS or command in AXIS_STOP_COMMANDS:
+        if command in ("stop", "reset", "tilt_rebase") or command in GUARD_CONTACT_COMMANDS or command in AXIS_STOP_COMMANDS:
             return True
         if command in GUARD_CLEARANCE_COMMANDS:
             return 0.0 <= value <= MAX_GUARD_CLEARANCE_M

@@ -72,6 +72,17 @@ def generate_launch_description() -> LaunchDescription:
             DeclareLaunchArgument("boom_unity_position_sign", default_value="1.0"),
             DeclareLaunchArgument("arm_unity_position_sign", default_value="1.0"),
             DeclareLaunchArgument("bucket_unity_position_sign", default_value="1.0"),
+            DeclareLaunchArgument("boom_down_load_stall_enabled", default_value="false"),
+            DeclareLaunchArgument("tilt_stop_enabled", default_value="true"),
+            DeclareLaunchArgument("tilt_stop_deg", default_value="5.0"),
+            DeclareLaunchArgument("tilt_stop_hold_sec", default_value="0.2"),
+            DeclareLaunchArgument("tilt_stop_recovery_margin_deg", default_value="1.0"),
+            DeclareLaunchArgument(
+                "tilt_roll_topic", default_value="/TB20e_0/current_body_roll_angle"
+            ),
+            DeclareLaunchArgument(
+                "tilt_pitch_topic", default_value="/TB20e_0/current_body_pitch_angle"
+            ),
             Node(
                 package="scratch_hci_bridge",
                 executable="scratch_hci_bridge",
@@ -185,6 +196,28 @@ def generate_launch_description() -> LaunchDescription:
                             LaunchConfiguration("bucket_unity_position_sign"),
                             value_type=float,
                         ),
+                        "boom_down_load_stall_enabled": ParameterValue(
+                            LaunchConfiguration("boom_down_load_stall_enabled"),
+                            value_type=bool,
+                        ),
+                        "tilt_stop_enabled": ParameterValue(
+                            LaunchConfiguration("tilt_stop_enabled"),
+                            value_type=bool,
+                        ),
+                        "tilt_stop_deg": ParameterValue(
+                            LaunchConfiguration("tilt_stop_deg"),
+                            value_type=float,
+                        ),
+                        "tilt_stop_hold_sec": ParameterValue(
+                            LaunchConfiguration("tilt_stop_hold_sec"),
+                            value_type=float,
+                        ),
+                        "tilt_stop_recovery_margin_deg": ParameterValue(
+                            LaunchConfiguration("tilt_stop_recovery_margin_deg"),
+                            value_type=float,
+                        ),
+                        "tilt_roll_topic": LaunchConfiguration("tilt_roll_topic"),
+                        "tilt_pitch_topic": LaunchConfiguration("tilt_pitch_topic"),
                     }
                 ],
             ),
