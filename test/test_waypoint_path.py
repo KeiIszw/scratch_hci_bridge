@@ -70,7 +70,7 @@ def test_incomplete_or_invalid_points_are_refused():
     assert buffer.apply('swing_dt', 1.0) == (False, None)         # θが未設定。
     assert buffer.apply('path_speed', 0) == (False, None) and buffer.apply('path_speed', 1001) == (False, None)
     assert buffer.apply('tip_phi', -30) == (False, None)          # r, z が未設定。
-    assert buffer.apply('press_boom_down', 0) == (False, None)    # 強さ・時間が未設定。
+    assert buffer.apply('press_boom_down', 0) == (False, None)    # 強さ・最大秒・目標深さが未設定。
     assert buffer.apply('drive_boom_down', 0) == (False, None)
 
 
@@ -93,14 +93,21 @@ def test_tip_move_and_primitives():
     buffer = WaypointBuffer()
     assert run(buffer, ('tip_r', 3.0), ('tip_z', -0.17), ('tip_phi', -61.3))[1] == dict(
         kind='move', target=dict(r=3.0, z=-0.17, phi=-61.3))
-    assert run(buffer, ('prim_strength', 69), ('prim_seconds', 1.35), ('press_boom_down', 0))[1] == dict(
-        kind='press', axis='boom', direction='down', strength_pct=69, duration_sec=1.35)
+    assert run(buffer, ('prim_strength', 69), ('prim_seconds', 1.35), ('prim_target', -0.74), ('press_boom_down', 0))[1] == dict(
+        kind='press', axis='boom', direction='down', strength_pct=69, depth_z=-0.74, max_sec=1.35)
     assert run(buffer, ('prim_strength', 86), ('prim_seconds', 4.5), ('prim_target', -163.7),
                ('prim_quantity_phi', 0), ('drive_bucket_scoop', 0))[1] == dict(
         kind='drive', axis='bucket', direction='scoop', strength_pct=86, timeout_sec=4.5,
         until=dict(quantity='phi', value=-163.7))
     # 使った引数は残さない（前の値で次の動作が走らない）。
     assert buffer.apply('press_arm_retract', 0) == (False, None)
+
+
+def test_press_without_target_depth_is_refused():
+    """押し付けは目標深さ z が必須（時間だけの旧形では実行しない）。"""
+    buffer = WaypointBuffer()
+    run(buffer, ('prim_strength', 69), ('prim_seconds', 1.35))
+    assert buffer.apply('press_boom_down', 0) == (False, None)
 
 
 def test_job_tracks_status_and_timeouts():

@@ -193,7 +193,7 @@ HTTPが1要求に `cmd` と `val` の1値だけなので、複数の値は値ご
 | path_run / path_run_contact | 点列を実行する（後者は接地・停滞で打ち切る）。実行後に点列は空 |
 | tip_r / tip_z → tip_phi | 刃先移動。tip_phi で確定して実行する |
 | prim_strength / prim_seconds / prim_target / prim_quantity_{r,z,phi} | 押し付け・動かすの引数（強さ[%]、時間または最大秒、目標、量） |
-| press_{boom,arm,bucket}_{向き} / drive_{boom,arm,bucket}_{向き} | 仮置きした引数で実行する（値は使わない） |
+| press_{boom,arm,bucket}_{向き} / drive_{boom,arm,bucket}_{向き} | 仮置きした引数で実行する（値は使わない）。押し付けは `prim_target` が目標深さ z[m]、`prim_seconds` が最大秒 |
 
 - reporter（val=0）: `path_status`（`running` / 直近の終了理由 / 実行前は `idle`）、`path_stretch`（速度上限のための時間の伸びの倍率）、
   `path_rejected_point`（却下された点の番号、1始まり）、`path_detail`。終了理由は `reached` / `contact` / `stalled` / `blocked` / `timeout` / `rejected` / `failed`。

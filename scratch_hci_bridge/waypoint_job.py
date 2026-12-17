@@ -11,7 +11,8 @@
   path_run / path_run_contact  積んだ点列を実行する（後者は接地・停滞で打ち切る）。実行後に点列は空になる。
   tip_r / tip_z / tip_phi    刃先移動。tip_phi で確定して実行する。
   prim_strength / prim_seconds / prim_target / prim_quantity_{r,z,phi}   接地中プリミティブの引数を仮置きする。
-  press_<関節>_<向き> / drive_<関節>_<向き>   仮置きの引数で押し付け・動かすを実行する（値は使わない）。
+                             prim_seconds は最大秒、prim_target は押し付けでは目標深さ z[m]、動かすでは目標の量の値。
+  press_<関節>_<向き> / drive_<関節>_<向き>   仮置きの引数で押し付け（目標深さ z まで、最大秒）・動かすを実行する（値は使わない）。
 排他と終了理由の返却は node.py の ScratchHciBridge が WaypointJob を使って行う。
 """
 from __future__ import annotations
@@ -97,10 +98,10 @@ class WaypointBuffer:
             self.primitive['quantity'] = QUANTITY_COMMANDS[command]
         elif command in PRESS_COMMANDS:
             axis, direction = PRESS_COMMANDS[command]
-            if not {'strength', 'seconds'} <= set(self.primitive):
+            if not {'strength', 'seconds', 'target'} <= set(self.primitive):
                 return False, None
             request = dict(kind='press', axis=axis, direction=direction, strength_pct=self.primitive['strength'],
-                           duration_sec=self.primitive['seconds'])
+                           depth_z=self.primitive['target'], max_sec=self.primitive['seconds'])
             self.primitive = {}
             return True, request
         elif command in DRIVE_COMMANDS:
