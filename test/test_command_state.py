@@ -2,6 +2,7 @@
 import math
 import unittest
 
+from scratch_hci_bridge.waypoint_job import WAYPOINT_COMMANDS
 from scratch_hci_bridge.command_state import (
     CommandState,
     JOINT_NAMES,
@@ -162,6 +163,8 @@ class CommandStateTest(unittest.TestCase):
         expected_commands.update(f"{m}_until_contact" for m in guard_motions)
         expected_commands.update(f"{m}_until_clearance" for m in guard_motions)
         expected_commands.update(("boom_stop", "arm_stop", "bucket_stop"))
+        # 経路・刃先移動・接地中プリミティブの引数と実行コマンド（waypoint_job.py）。
+        expected_commands.update(WAYPOINT_COMMANDS)
         self.assertEqual(SUPPORTED_COMMANDS, expected_commands)
 
         joint_commands = {

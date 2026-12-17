@@ -5,6 +5,9 @@ import math
 import threading
 from dataclasses import dataclass
 
+# 経路・刃先移動・接地中プリミティブの引数と実行コマンド（waypoint_job.py）。
+from scratch_hci_bridge.waypoint_job import WAYPOINT_COMMANDS
+
 
 JOINT_NAMES = ("blade", "body", "swing", "boom", "arm", "bucket", "thumb")
 ABSOLUTE_JOINT_COMMANDS = {f"{joint}_angle": joint for joint in JOINT_NAMES}
@@ -77,6 +80,7 @@ SUPPORTED_COMMANDS = (
     | frozenset(GUARD_CONTACT_COMMANDS)
     | frozenset(GUARD_CLEARANCE_COMMANDS)
     | frozenset(AXIS_STOP_COMMANDS)
+    | WAYPOINT_COMMANDS
     | frozenset(("left_crawler_speed", "right_crawler_speed", "stop", "reset", "barrier", "tilt_rebase"))
 )
 
@@ -133,6 +137,9 @@ class CommandState:
         if command == "barrier":
             return value in (0, 1)
         if command in ("stop", "reset", "tilt_rebase") or command in GUARD_CONTACT_COMMANDS or command in AXIS_STOP_COMMANDS:
+            return True
+        if command in WAYPOINT_COMMANDS:
+            # 値の検査と順序の検査は WaypointBuffer が行う（ノードのコールバックで拒否できる）。
             return True
         if command in GUARD_CLEARANCE_COMMANDS:
             return 0.0 <= value <= MAX_GUARD_CLEARANCE_M

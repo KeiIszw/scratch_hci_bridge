@@ -19,7 +19,7 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.signals import SignalHandlerOptions
 from sensor_msgs.msg import JointState
-from std_msgs.msg import Float64, UInt8, Int8
+from std_msgs.msg import Float64, UInt8, Int8, String
 from trajectory_msgs.msg import JointTrajectoryPoint
 
 from scratch_hci_bridge.command_state import (
@@ -38,6 +38,7 @@ from scratch_hci_bridge.trajectory_scheduler import (
     TrajectoryScheduler,
 )
 from scratch_hci_bridge.trajectory_targets import PID_JOINTS, PID_ROS_TO_HTTP
+from scratch_hci_bridge.waypoint_job import RUN_COMMANDS, WAYPOINT_COMMANDS, WaypointBuffer, WaypointJob
 
 
 PID_HTTP_JOINT_NAMES = frozenset(http_name for http_name, _ in PID_JOINTS)
@@ -320,6 +321,17 @@ class ScratchHciBridge(Node):
             **{name: float(self.get_parameter(name).value) for name in
                ("max_dispatch_delay_sec",)},
         )
+        # 経路・刃先移動・接地中プリミティブは、関節軌道を実行ノード（tb20e_waypoint_executor）が出す。
+        # ブリッジは点列を仕事（JSON）にして渡し、終了理由を受け取るだけで、仕事の間は自分の関節軌道を出さない。
+        waypoint_prefix = str(self.declare_parameter('waypoint_topic_prefix', '/TB20e_0/waypoint').value).rstrip('/')
+        self._waypoint_buffer = WaypointBuffer()
+        self._waypoint_job = WaypointJob(
+            accept_timeout_sec=float(self.declare_parameter('waypoint_accept_timeout_sec', 3.0).value),
+            status_timeout_sec=float(self.declare_parameter('waypoint_status_timeout_sec', 2.0).value))
+        self._waypoint_request_publisher = self.create_publisher(String, waypoint_prefix+'/request', 10)
+        self._waypoint_cancel_publisher = self.create_publisher(String, waypoint_prefix+'/cancel', 10)
+        self._waypoint_status_subscription = self.create_subscription(
+            String, waypoint_prefix+'/status', self._waypoint_status_callback, 10)
         self._ground_contact_subscription = self.create_subscription(
             Int8, ground_prefix+'/contact', self._ground_contact_callback, 10)
         self._ground_clearance_subscription = self.create_subscription(
@@ -369,8 +381,8 @@ class ScratchHciBridge(Node):
             http_port,
             self._state,
             self._command_callback,
-            # HTTPの完了確認は、同じschedulerが管理するキューとAction状態を参照する。
-            self._trajectory_scheduler.motion_status,
+            # HTTPの完了確認は、同じschedulerが管理するキューとAction状態に、実行ノードの仕事の有無を足したものを参照する。
+            self._motion_status,
             self._trajectory_scheduler.motion_error,
             self._http_activity,
             self._motion_lock,
@@ -410,6 +422,13 @@ class ScratchHciBridge(Node):
             if command in ("stop", "reset"):
                 self._stop_motion(reset=command == "reset")
                 return
+            if command in WAYPOINT_COMMANDS:
+                return self._waypoint_command(command, value)
+            if self._path_active() and self._conflicts_with_path(command):
+                # 経路の実行中は実行ノードだけが関節軌道を出す。ブリッジの軌道が混ざると同じ関節を二重に動かすため、
+                # 仕事ごと止めて異常にする（HTTP 拡張が 400 を無視しても motion_status で検出できる）。
+                self._stop_motion('path_active_conflict')
+                return False
             if command == "tilt_rebase":
                 # 傾き緊急停止の解除（reset）とは分け、明示指令の時だけ水平基準を取り直す。
                 self._trajectory_scheduler.rebase_tilt()
@@ -464,6 +483,80 @@ class ScratchHciBridge(Node):
             # HTTP受付中に検知した失敗も最初の原因をログへ残す。
             self._log_new_motion_failure(previous_error)
 
+    def _path_active(self) -> bool:
+        job = getattr(self, '_waypoint_job', None)
+        return job is not None and job.active
+
+    @staticmethod
+    def _conflicts_with_path(command: str) -> bool:
+        """ブリッジが関節軌道を出す指令か。速度上限の設定・走行・直結関節は軌道を出さないので衝突しない。"""
+        if command in GUARD_CONTACT_COMMANDS or command in GUARD_CLEARANCE_COMMANDS or command in AXIS_STOP_COMMANDS:
+            return True
+        relative = RELATIVE_JOINT_COMMANDS.get(command)
+        joint = relative.joint if relative is not None else ABSOLUTE_JOINT_COMMANDS.get(command)
+        return joint in PID_HTTP_JOINT_NAMES
+
+    def _motion_status(self) -> int:
+        """HTTPの動作状態。実行ノードが動かしている間は、schedulerが空でも busy にする。"""
+        status = self._trajectory_scheduler.motion_status()
+        return 1 if status != -1 and self._path_active() else status
+
+    def _waypoint_command(self, command: str, value: float) -> bool:
+        """経路・刃先移動・プリミティブの引数を積み、実行コマンドなら仕事として実行ノードへ渡す。"""
+        accepted, request = self._waypoint_buffer.apply(command, value)
+        if not accepted:
+            if command in RUN_COMMANDS and not self._path_active():
+                # 引数が足りない実行も、Scratch の待ちが終われるよう rejected を返す（HTTP 拡張は 400 を無視する）。
+                self._waypoint_job.finish('rejected', 'invalid_arguments')
+            return False
+        if request is None:
+            return True
+        if self._path_active() or self._trajectory_scheduler.has_work():
+            # シリアルでは「止まるまで待つ」の後に始めるので、ここへ来るのは関節の動作が残っている時だけ。
+            # 混ぜて動かさず、関節の動作ごと止めて異常にする。
+            if not self._path_active():
+                self._waypoint_job.finish('failed', 'path_rejected_busy')
+            self._stop_motion('path_rejected_busy')
+            return False
+        self._trajectory_scheduler.accept_motion()
+        text = self._waypoint_job.start(request, time.monotonic())
+        self._waypoint_request_publisher.publish(String(data=text))
+        self.get_logger().info(f"Waypoint job sent: {text[:300]}")
+        # 実行ノードが全軸を動かせるよう、仕事の間は軸マスクを全軸許可にする。
+        self._publish_active_axis_mask()
+        return True
+
+    def _abort_path(self, reason: str, *, reset: bool = False) -> None:
+        """実行中の仕事があれば実行ノードへ中止を伝え、failed で終える。reset では直近の終了理由も消す。"""
+        job = getattr(self, '_waypoint_job', None)
+        if job is None:
+            return
+        if job.active:
+            self._waypoint_cancel_publisher.publish(String(data=f'{{"id": "{job.id}"}}'))
+            job.finish('failed', reason)
+        if reset:
+            job.reset()
+            self._waypoint_buffer.reset()
+
+    @_motion_serialized
+    def _waypoint_status_callback(self, message: String) -> None:
+        """実行ノードの状態を取り込み、仕事が終わったらブリッジの状態を実測基準へ戻す。"""
+        if self._waypoint_job.on_status(message.data, time.monotonic()):
+            self._finish_waypoint_job()
+
+    def _finish_waypoint_job(self) -> None:
+        job = self._waypoint_job
+        self.get_logger().info(
+            f"Waypoint job {job.id} finished: {job.outcome} {job.detail} stretch={job.stretch:.3f} "
+            f"rejected_point={job.rejected_point}")
+        # 実行ノードが動かした関節の位置を、次のブリッジ指令の基準にする（古い目標へ戻さない）。
+        self._trajectory_scheduler.rebase_after_external_motion()
+        if job.outcome == 'failed':
+            # 失敗は既存の接地動作の失敗と同じく異常として残し、Scratch の待ちを停止へ導く。
+            self._stop_motion('path_' + (job.detail.split(':')[0] or 'failed'))
+            return
+        self._publish_active_axis_mask()
+
     @_motion_serialized
     def _ground_contact_callback(self, message):
         self._trajectory_scheduler.update_ground_contact(message.data)
@@ -490,6 +583,12 @@ class ScratchHciBridge(Node):
             return scheduler.stall_position(index)
         if command == 'stall_joints':
             return scheduler.stall_joints()
+        if command.startswith('path_'):
+            job = self._waypoint_job
+            return {'path_status': lambda: 'running' if job.active else job.outcome,
+                    'path_stretch': lambda: f'{job.stretch:.3f}',
+                    'path_rejected_point': lambda: str(job.rejected_point),
+                    'path_detail': lambda: job.detail}[command]()
         return scheduler.motion_outcome()
 
     @_motion_serialized
@@ -553,6 +652,7 @@ class ScratchHciBridge(Node):
     def _stop_motion(self, reason: str = "stopped", *, reset: bool = False) -> None:
         """HTTP応答は終端結果を待たず、cancelの要求だけを行う。"""
         previous_error = self._trajectory_scheduler.motion_error()
+        self._abort_path(reason or 'stopped', reset=reset or reason == '')
         # reset後のcancel待ちで空の理由を再通知しても、失敗ラッチを作り直さない。
         self._trajectory_scheduler.stop(reason, reset=reset or reason == '')
         self._log_new_motion_failure(previous_error)
@@ -566,8 +666,12 @@ class ScratchHciBridge(Node):
         now = time.monotonic()
         if (self._lease_enabled and now - self._last_http_at > self._client_lease_sec
                 and (self._trajectory_scheduler.has_work() or self._mask_catch_up_targets
-                     or self._trajectory_scheduler.resistance_held_axes())):
+                     or self._trajectory_scheduler.resistance_held_axes() or self._path_active())):
             self._stop_motion("lease_expired")
+        if self._path_active():
+            reason = self._waypoint_job.check_timeouts(now)
+            if reason:
+                self._stop_motion('path_' + reason)
         tilt_enabled = getattr(self._trajectory_scheduler, "tilt_enabled", None)
         if (
             tilt_enabled
@@ -623,7 +727,8 @@ class ScratchHciBridge(Node):
             publisher.publish(message)
 
     def _send_pending_trajectory(self) -> None:
-        if self._goal_response_future is not None or self._stop_pending:
+        if self._goal_response_future is not None or self._stop_pending or self._path_active():
+            # 実行ノードが関節を動かしている間は、ブリッジの軌道を送らない（排他）。
             return
         replacing = None
         if self._active_goal_handle is not None:
@@ -826,6 +931,9 @@ class ScratchHciBridge(Node):
         for bit, (http_name, _) in enumerate(PID_JOINTS):
             if http_name in active_joints:
                 mask |= 1 << bit
+        if self._path_active():
+            # 実行ノードの経路・プリミティブは、4軸の出力を許可しないと関節が動かない。
+            mask = (1 << len(PID_JOINTS)) - 1
         # idle時の再publishで、単独replayが所有するマスクを上書きしない。
         if only_if_changed and mask == self._last_active_axis_mask:
             return

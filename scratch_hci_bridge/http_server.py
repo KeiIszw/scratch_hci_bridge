@@ -57,7 +57,8 @@ class ScratchHTTPRequestHandler(BaseHTTPRequestHandler):
         # Scratchから動作完了を確認する要求。ここでは新しい動作指令を登録しない。
         if query["type"] == ["reporter"]:
             if (len(query['cmd']) == 1 and query['cmd'][0] in
-                    ('joint_angle', 'stall_joints', 'stall_position', 'motion_outcome', 'axis_moving')):
+                    ('joint_angle', 'stall_joints', 'stall_position', 'motion_outcome', 'axis_moving',
+                                              'path_status', 'path_stretch', 'path_rejected_point', 'path_detail')):
                 command = query['cmd'][0]
                 allowed = ('0', '1', '2', '3') if command in ('joint_angle', 'stall_position', 'axis_moving') else ('0',)
                 callback = type(self).sensor_reporter_callback
