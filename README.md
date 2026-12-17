@@ -178,6 +178,34 @@ heartbeatを一度受けるとリース監視が有効になり、その後のHT
 位置許容・速度上限・期限はいずれも正の有限値です。旧`serial_arrival_tolerance_deg`は廃止しました。
 bringupではcontrollers YAMLのHTTP節から設定できます（bringup README参照）。
 
+## 通過点の経路・接地中プリミティブ（実行ノードへの受け渡し）
+
+経路（通過点の列）・刃先移動・押し付け・動かすは、関節軌道を `tb20e_waypoint_executor` ノードが出します。
+ブリッジは値ごとのHTTP指令を仕事（JSON）に組み立てて渡し、終了理由を返すだけです（`waypoint_job.py`）。
+HTTPが1要求に `cmd` と `val` の1値だけなので、複数の値は値ごとの指令で仮置きし、確定・実行の指令で1件にします。
+
+| 指令 | val |
+|---|---|
+| path_begin | 使わない。点列を空にする |
+| wp_r / wp_z / wp_phi → wp_dt | 縦断面の点の値を仮置き → 直前の点からの所要時間[s]で確定（r,z,φが揃っていなければ400） |
+| swing_theta → swing_dt | 旋回の点（θ[deg] → 所要時間[s]） |
+| path_speed | 経路の速さ[%]（0〜1000）。次の1回の実行にだけ使う |
+| path_run / path_run_contact | 点列を実行する（後者は接地・停滞で打ち切る）。実行後に点列は空 |
+| tip_r / tip_z → tip_phi | 刃先移動。tip_phi で確定して実行する |
+| prim_strength / prim_seconds / prim_target / prim_quantity_{r,z,phi} | 押し付け・動かすの引数（強さ[%]、時間または最大秒、目標、量） |
+| press_{boom,arm,bucket}_{向き} / drive_{boom,arm,bucket}_{向き} | 仮置きした引数で実行する（値は使わない） |
+
+- reporter（val=0）: `path_status`（`running` / 直近の終了理由 / 実行前は `idle`）、`path_stretch`（速度上限のための時間の伸びの倍率）、
+  `path_rejected_point`（却下された点の番号、1始まり）、`path_detail`。終了理由は `reached` / `contact` / `stalled` / `blocked` / `timeout` / `rejected` / `failed`。
+- 実行ノードとのトピック（`std_msgs/String` のJSON）: `/TB20e_0/waypoint/request`、`/cancel`（ブリッジ→ノード）、`/status`（ノード→ブリッジ）。パラメータ `waypoint_topic_prefix`。
+- **排他**: 仕事の間は `motion_status` が busy、軸マスクは全軸許可、ブリッジ自身の関節軌道は送りません。
+  この間にブリッジの関節軌道を出す指令（関節の角度・相対・接地まで・単独停止）が来ると、仕事を中止して `path_active_conflict` で異常にします（resetまで再始動不可）。
+  仕事の開始時にschedulerへ動作が残っていれば開始を拒否し `path_rejected_busy` で異常にします（Scratch側は先に「止まるまで待つ」を呼ぶ）。
+  stop / reset / リース切れ / 傾き緊急停止は、実行ノードへ中止（cancel）を送り、実行ノードは実測位置で保持します。
+- 仕事が終わると、schedulerの古い目標と計画を捨て（`rebase_after_external_motion`）、次のブリッジ指令を実測基準で始めます。
+- 実行ノードが応答しない時は、受理待ち3秒（`waypoint_accept_timeout_sec`）、実行中の生存通知の途絶2秒（`waypoint_status_timeout_sec`）で中止し、`path_executor_unavailable` / `path_executor_lost` で異常にします。
+- `failed` は既存の接地動作の失敗と同じく異常として残ります。`rejected`（検査での拒否）・`timeout`・`stalled` などは異常にせず、Scratchの分岐に使えます。
+
 ## 主なROSパラメータ
 
 | 名前 | 既定 | 用途 |
