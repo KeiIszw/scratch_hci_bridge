@@ -30,7 +30,17 @@ def run(buffer, *commands):
     return result
 
 
+# Scratch の定義（tb20e_motion_capture の waypoint_sb3）が送るコマンド。tb20e_ros2 側のテストが同じ集合を固定している。
+SCRATCH_DEFINITION_COMMANDS = {
+    'path_begin', 'wp_r', 'wp_z', 'wp_phi', 'wp_dt', 'swing_theta', 'swing_dt', 'path_speed', 'path_run', 'path_run_contact',
+    'tip_r', 'tip_z', 'tip_phi', 'prim_strength', 'prim_seconds', 'prim_target',
+    'prim_quantity_r', 'prim_quantity_z', 'prim_quantity_phi',
+    *(f'{kind}_{axis}_{d}' for kind in ('press', 'drive') for axis, ds in
+      (('boom', ('down', 'up')), ('arm', ('retract', 'extend')), ('bucket', ('scoop', 'dump'))) for d in ds)}
+
+
 def test_commands_are_registered_with_the_bridge():
+    assert WAYPOINT_COMMANDS == SCRATCH_DEFINITION_COMMANDS
     assert WAYPOINT_COMMANDS <= SUPPORTED_COMMANDS
     assert {'path_run', 'path_run_contact', 'tip_phi', 'press_boom_down', 'drive_bucket_scoop'} <= WAYPOINT_COMMANDS
 
