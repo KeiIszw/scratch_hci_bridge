@@ -878,6 +878,36 @@ class TrajectoryScheduler:
             self._motion_failed = self._last_error not in ('', 'stopped')
             self._stopped = not reset and reason == 'stopped'
 
+    def rebase_after_external_motion(self):
+        """実行ノード（経路・プリミティブ）が関節を動かした後、古い計画を捨てて次の指令を実測基準で始められるようにする。
+
+        scheduler は直前の目標（_commanded_targets_rad）と計画（_timeline）を次の相対指令の基準にするため、
+        外で動いた関節に古い基準を残すと、次の goal が経路の前の位置へ関節を戻してしまう。
+        stop() と違って異常の記録・終了理由・傾き基準は触らない。計画が残っている（動作中）時は何もせず False を返す。
+        """
+        with self._lock:
+            if self._commands or self._in_flight is not None or self._interrupting:
+                return False
+            self._timeline = None
+            self._pending.clear()
+            self._arrival_pending.clear()
+            self._arrival_gate = False
+            self._completed_track_key = None
+            self._commanded_targets_rad.clear()
+            self._serial_holds.clear()
+            self._resistance_holds.clear()
+            self._stall_basis_axes.clear()
+            self._guard_segment = None
+            self._guard_hold_revision = None
+            self._guard_hold_position = None
+            self._guard_finishing = False
+            self._tracking_trajectory = None
+            self._motion_started_at = None
+            self._ready_at = None
+            for samples in self._stall_samples.values():
+                samples.clear()
+            return True
+
     def stale_feedback(self, now=None):
         current = time.monotonic() if now is None else now
         with self._lock:
